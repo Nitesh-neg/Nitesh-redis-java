@@ -72,7 +72,10 @@ public class ReplicaClient {
                         String key = command.get(1);
                         String value = command.get(2);
                         long expiryTime = Long.MAX_VALUE;
-                        Main.map.put(key, new Main.ValueWithExpiry(value, expiryTime));
+                        synchronized (Main.LOCK) {
+                            Main.map.put(key, new Main.ValueWithExpiry(value, expiryTime));
+                            Main.LOCK.notifyAll();
+                        }
                         connection.setOffset(connection.getOffset() + result.bytesConsumed);
                       //  System.out.println("**********************************************************************8");
                         break;

@@ -1,34 +1,50 @@
-[![progress-banner](https://backend.codecrafters.io/progress/redis/28f5c4fe-4456-4101-a8cb-478c9d8e0b27)](https://app.codecrafters.io/users/codecrafters-bot?r=2qF)
+# Nitesh Redis Java
 
-This is a starting point for Java solutions to the
-["Build Your Own Redis" Challenge](https://codecrafters.io/challenges/redis).
+![Java](https://img.shields.io/badge/Java-17%2B-blue)
+![License](https://img.shields.io/badge/License-MIT-green)
+![Build](https://img.shields.io/badge/Build-Passing-brightgreen)
 
-In this challenge, you'll build a toy Redis clone that's capable of handling
-basic commands like `PING`, `SET` and `GET`. Along the way we'll learn about
-event loops, the Redis protocol and more.
+A lightweight, Redis-inspired in-memory data store implemented in Java. Supports key-value pairs, lists, streams, transactions, replication, and more. Ideal for learning, prototyping, or embedding Redis-like functionality into Java projects.
 
-**Note**: If you're viewing this repo on GitHub, head over to
-[codecrafters.io](https://codecrafters.io) to try the challenge.
+## ✨ Features
 
-# Passing the first stage
+### Data Types
+- **Strings**: SET, GET, INCR
+- **Lists**: RPUSH, LRANGE, LPOP, BLPOP
+- **Streams**: XADD, XRANGE, XREAD with blocking support
 
-The entry point for your Redis implementation is in `src/main/java/Main.java`.
-Study and uncomment the relevant code, and push your changes to pass the first
-stage:
+### Advanced Features
+- 🧮 Transactions: MULTI, EXEC, DISCARD
+- ⏳ Blocking operations: BLPOP
+- 🔄 Replication: PSYNC, master-replica with offset tracking
 
-```sh
-git commit -am "pass 1st stage" # any msg
-git push origin master
-```
+### Protocol Support
+- 📡 Full RESP (Redis Serialization Protocol) implementation
+- 🚀 Command pipelining support
+- 🔄 Replication protocol compatibility
 
-That's all!
+## 🚀 Getting Started
 
-# Stage 2 & beyond
+### Prerequisites
+- Java 17 or higher
+- Maven 3.6+
 
-Note: This section is for stages 2 and beyond.
+### Installation
+```bash
+git clone https://github.com/Nitesh-neg/Nitesh-redis-java.git
+cd Nitesh-redis-java
+mvn clean package
 
-1. Ensure you have `mvn` installed locally
-1. Run `./your_program.sh` to run your Redis server, which is implemented in
-   `src/main/java/Main.java`.
-1. Commit your changes and run `git push origin master` to submit your solution
-   to CodeCrafters. Test output will be streamed to your terminal.
+Running the Server
+
+Standalone mode:
+bash
+
+java -jar target/redis-java.jar --port 6379
+
+Replica mode:
+bash
+
+java -jar target/redis-java.jar --port 6380 --replicaof localhost 6379
+
+
