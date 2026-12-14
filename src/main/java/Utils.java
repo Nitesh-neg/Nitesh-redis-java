@@ -9,10 +9,12 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class Utils {
 
-    public static long master_offset = 0;
+    // Written while holding Main.LOCK, read by WAIT without it.
+    public static volatile long master_offset = 0;
     public static Main.ParseResult prevCommand = null;
     public static Map<String, List<String>> rpushMap = new ConcurrentHashMap<>();
     public static boolean added_or_not = false;
+    // Guarded by Main.LOCK.
     public static List<OutputStream> blocked = new ArrayList<>();
 
 
@@ -55,39 +57,50 @@ public class Utils {
                 }
 
 
+                // waiting for the replicas to acknowledge the command that are sent to them by the master (line SET key value)
+                // to make sure that the replicas are in sync with the master
+                // if the replicas are not in sync, then we will wait for the replicas to acknowledge
+                //
+                // WAIT does not touch the keyspace and can wait for a long time,
+                // so it runs outside the global lock to avoid stalling other clients.
+
+                if (cmd.equals("WAIT")) {
+                    long currentMasterOffset =  master_offset;
+                    int required_replica=Integer.parseInt(command.get(1));
+                    int timeout = Integer.parseInt(command.get(2));
+                    System.out.println("entered wait conditon");
+                    System.out.println(currentMasterOffset);
+                    int replicasAcked = ReplicaAckWaiter.waitForAcks(required_replica,timeout, currentMasterOffset);// required , timeout, masteroffset
+                    if(currentMasterOffset == 0) {
+                        replicasAcked = Main.replicaConnections.size();
+                    }
+                    String resp1 = ":" + replicasAcked + "\r\n";
+                    outputStream.write(resp1.getBytes("UTF-8"));
+                    outputStream.flush();
+                    continue;
+                }
+
+                // Every other command runs while holding Main.LOCK, so commands from
+                // different clients execute one at a time (like real Redis's single
+                // command thread). The reply is built in a buffer and only written to
+                // the socket after the lock is released, so a slow client can't stall
+                // the rest of the server.
+
+                ByteArrayOutputStream reply = new ByteArrayOutputStream();
+
+                synchronized (Main.LOCK) {
                 switch (cmd) {
 
-                    // waiting for the replicas to acknowledge the command that are sent to them by the master (line SET key value)
-                    // to make sure that the replicas are in sync with the master
-                    // if the replicas are not in sync, then we will wait for the replicas to acknowledge
-
-                    case "WAIT":      
-                                
-                            long currentMasterOffset =  master_offset;
-                            int required_replica=Integer.parseInt(command.get(1));
-                            int timeout = Integer.parseInt(command.get(2));
-                            System.out.println("entered wait conditon");
-                            System.out.println(master_offset);
-                            int replicasAcked = ReplicaAckWaiter.waitForAcks(required_replica,timeout, currentMasterOffset);// required , timeout, masteroffset
-                            if(master_offset == 0) {
-                                replicasAcked = Main.replicaConnections.size();
-                            }
-                            String resp1 = ":" + replicasAcked + "\r\n";
-                            outputStream.write(resp1.getBytes("UTF-8"));
-                            outputStream.flush();
-
-                        break;
-
                     case "PING":
-                        outputStream.write("+PONG\r\n".getBytes());
-                        outputStream.flush();
+                        reply.write("+PONG\r\n".getBytes());
+                        reply.flush();
                         break;
 
                     case "ECHO":
                         String echoMsg = command.get(1);
                         String resp = "$" + echoMsg.length() + "\r\n" + echoMsg + "\r\n";
-                        outputStream.write(resp.getBytes());
-                        outputStream.flush();
+                        reply.write(resp.getBytes());
+                        reply.flush();
                         break;
 
                     // putting the key-value pair in the map
@@ -95,20 +108,20 @@ public class Utils {
 
                     case "SET":
                        String set_resp =  handleSetCommand(command, result.bytesConsumed);
-                       outputStream.write(set_resp.getBytes("UTF-8"));
-                       outputStream.flush();
+                       reply.write(set_resp.getBytes("UTF-8"));
+                       reply.flush();
                         break;
 
                     // getting the value of the key from the map
 
                     case "GET":
                         String get_resp = handleGetCommand(command);
-                        outputStream.write(get_resp.getBytes("UTF-8"));
-                        outputStream.flush();
+                        reply.write(get_resp.getBytes("UTF-8"));
+                        reply.flush();
                         break;
 
                     case "CONFIG":
-                        handleConfigCommand(command, outputStream);
+                        handleConfigCommand(command, reply);
                         break;
 
                     case "REPLCONF":
@@ -123,8 +136,8 @@ public class Utils {
                         }
 
                         if (!command.get(1).equalsIgnoreCase("GETACK")) {
-                            outputStream.write("+OK\r\n".getBytes());
-                            outputStream.flush();
+                            reply.write("+OK\r\n".getBytes());
+                            reply.flush();
                             break;
                         }
                         // Else: GETACK — do nothing, wait for ACK
@@ -137,24 +150,24 @@ public class Utils {
                     // finding all the keys stored in the database
 
                     case "KEYS":
-                        handleKeysCommand(command, outputStream);
+                        handleKeysCommand(command, reply);
                         break;
 
                     case "INFO":
-                        handleInfoCommand(command, outputStream);
+                        handleInfoCommand(command, reply);
                         break;
 
                     // finding the type of value stored in the key
                    case "TYPE":
                         String key = command.get(1);
                         if (Main.map.containsKey(key)) {
-                            outputStream.write("+string\r\n".getBytes());
+                            reply.write("+string\r\n".getBytes());
                         } else if (Main.streamMap.containsKey(key)) {
-                            outputStream.write("+stream\r\n".getBytes());
+                            reply.write("+stream\r\n".getBytes());
                         } else {
-                            outputStream.write("+none\r\n".getBytes());
+                            reply.write("+none\r\n".getBytes());
                         }
-                        outputStream.flush();
+                        reply.flush();
                         break;
 
                     // adding a new entry to the stream
@@ -176,8 +189,8 @@ public class Utils {
                         // Parse entry ID
                         String[] parts = entryId.split("-");
                         if (parts.length != 2) {
-                            outputStream.write("-ERR Invalid entry ID format\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("-ERR Invalid entry ID format\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -209,8 +222,8 @@ public class Utils {
                         }
 
                         if (ts == 0 && seq == 0) {
-                            outputStream.write("-ERR The ID specified in XADD must be greater than 0-0\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("-ERR The ID specified in XADD must be greater than 0-0\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -222,8 +235,8 @@ public class Utils {
                             long lastSeq = Long.parseLong(lastParts[1]);
 
                             if (ts < lastTs || (ts == lastTs && seq <= lastSeq)) {
-                                outputStream.write("-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".getBytes("UTF-8"));
-                                outputStream.flush();
+                                reply.write("-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".getBytes("UTF-8"));
+                                reply.flush();
                                 break;
                             }
                         }
@@ -234,8 +247,8 @@ public class Utils {
 
                        
                         String respBulk = "$" + entryId.length() + "\r\n" + entryId + "\r\n";
-                        outputStream.write(respBulk.getBytes("UTF-8"));
-                        outputStream.flush();
+                        reply.write(respBulk.getBytes("UTF-8"));
+                        reply.flush();
                         break;
                     
                         // reading the entries from the stream , startId and endId are included in the range
@@ -250,8 +263,8 @@ public class Utils {
                         List<Main.StreamEntry> streamEntries = Main.streamMap.get(stream);
 
                         if (streamEntries == null || streamEntries.isEmpty()) {
-                            outputStream.write("*0\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("*0\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -293,8 +306,8 @@ public class Utils {
                         respStream.append("*").append(matched.size()).append("\r\n");
                         for (String m : matched) respStream.append(m);
 
-                        outputStream.write(respStream.toString().getBytes("UTF-8"));
-                        outputStream.flush();
+                        reply.write(respStream.toString().getBytes("UTF-8"));
+                        reply.flush();
                         break;
 
                     // readin the entires , greater than the given streamId
@@ -309,7 +322,7 @@ public class Utils {
                             // Handle blocking read
                             //long deadline = Integer.parseInt(command.get(2)) +  System.currentTimeMillis();
 
-                            blockingRead(command, outputStream);
+                            blockingRead(command, reply);
                             break;
                         }
 
@@ -369,16 +382,16 @@ public class Utils {
                         }
 
                         if (allStreamsOutput.isEmpty()) {
-                            outputStream.write("*0\r\n".getBytes("UTF-8"));
+                            reply.write("*0\r\n".getBytes("UTF-8"));
                         } else {
                             fullResponse.append("*").append(allStreamsOutput.size()).append("\r\n");
                             for (String streamResp : allStreamsOutput) {
                                 fullResponse.append(streamResp);
                             }
-                            outputStream.write(fullResponse.toString().getBytes("UTF-8"));
+                            reply.write(fullResponse.toString().getBytes("UTF-8"));
                         }
 
-                        outputStream.flush();
+                        reply.flush();
                         break; 
                         
                     // for increamting the value of a key by 1
@@ -387,8 +400,8 @@ public class Utils {
                     
                     case "INCR":
                           String resp_fromIncr = handleIncrCommand(command);
-                          outputStream.write(resp_fromIncr.getBytes("UTF-8"));
-                          outputStream.flush();
+                          reply.write(resp_fromIncr.getBytes("UTF-8"));
+                          reply.flush();
                         break;
 
 
@@ -396,21 +409,21 @@ public class Utils {
                         // Start a transaction
                         transactionStarted = true;
                        // Main.transactionCommands = new ArrayList<>();
-                        outputStream.write("+OK\r\n".getBytes());
-                        outputStream.flush();
+                        reply.write("+OK\r\n".getBytes());
+                        reply.flush();
                         break;
 
 
                     case "EXEC":
                         
                        if(!transactionStarted){
-                            outputStream.write("-ERR EXEC without MULTI\r\n".getBytes());
-                            outputStream.flush();
+                            reply.write("-ERR EXEC without MULTI\r\n".getBytes());
+                            reply.flush();
                             break;
                        }
                        if(transactionCommands.isEmpty() && transactionStarted) {
-                            outputStream.write("*0\r\n".getBytes());
-                            outputStream.flush();
+                            reply.write("*0\r\n".getBytes());
+                            reply.flush();
                             transactionStarted = false;
                             break;
                         }else{
@@ -434,8 +447,8 @@ public class Utils {
                                 }
                                 execResponse.append(response);
                             }
-                            outputStream.write(execResponse.toString().getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write(execResponse.toString().getBytes("UTF-8"));
+                            reply.flush();
                             transactionStarted = false;
                             break;
                         }
@@ -447,11 +460,11 @@ public class Utils {
                                if(transactionStarted){
                                     transactionCommands.clear();
                                     transactionStarted = false;
-                                    outputStream.write("+OK\r\n".getBytes());
-                                    outputStream.flush();
+                                    reply.write("+OK\r\n".getBytes());
+                                    reply.flush();
                                 } else {
-                                    outputStream.write("-ERR DISCARD without MULTI\r\n".getBytes());
-                                    outputStream.flush();
+                                    reply.write("-ERR DISCARD without MULTI\r\n".getBytes());
+                                    reply.flush();
                                } 
                                
                                break;
@@ -468,8 +481,8 @@ public class Utils {
                             }
 
                             String respRpush = ":" + rpushMap.get(rpushKey).size() + "\r\n";
-                            outputStream.write(respRpush.getBytes());
-                            outputStream.flush();
+                            reply.write(respRpush.getBytes());
+                            reply.flush();
                         }else {
                             List<String> newList = new ArrayList<>();
                             int command_no = 2;
@@ -480,8 +493,8 @@ public class Utils {
                             rpushMap.put(rpushKey, newList);
 
                             String respRpush = ":" + newList.size() + "\r\n";
-                            outputStream.write(respRpush.getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write(respRpush.getBytes("UTF-8"));
+                            reply.flush();
                         }
 
                         break;
@@ -496,8 +509,8 @@ public class Utils {
 
                         List<String> lrangeList = rpushMap.get(lrangeKey);
                         if (lrangeList == null || lrangeList.isEmpty() ) {
-                            outputStream.write("*0\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("*0\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -509,8 +522,8 @@ public class Utils {
                         end = Math.min(size - 1, end);
 
                         if (start > end || start >= size) {
-                            outputStream.write("*0\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("*0\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -521,8 +534,8 @@ public class Utils {
                             lrangeResp.append("$").append(item.length()).append("\r\n").append(item).append("\r\n");
                         }
 
-                        outputStream.write(lrangeResp.toString().getBytes("UTF-8"));
-                        outputStream.flush();
+                        reply.write(lrangeResp.toString().getBytes("UTF-8"));
+                        reply.flush();
                         break;
 
                     // insert the element at the start --> index 0
@@ -536,8 +549,8 @@ public class Utils {
                         }
                         rpushMap.put(key, list);
                         String response = ":" + list.size() + "\r\n";
-                        outputStream.write(response.getBytes("UTF-8"));
-                        outputStream.flush();
+                        reply.write(response.getBytes("UTF-8"));
+                        reply.flush();
                         break;
 
                     // for getting the length of the list
@@ -548,11 +561,11 @@ public class Utils {
                         key = command.get(1);
                         if(rpushMap.containsKey(key)){
                             String resp_list = ":"+ rpushMap.get(key).size()+"\r\n";
-                            outputStream.write(resp_list.getBytes());
-                            outputStream.flush();
+                            reply.write(resp_list.getBytes());
+                            reply.flush();
                         }else{
-                            outputStream.write(":0\r\n".getBytes());
-                            outputStream.flush();
+                            reply.write(":0\r\n".getBytes());
+                            reply.flush();
                         }
                         break;
 
@@ -570,8 +583,8 @@ public class Utils {
                         List<String> lpopList = rpushMap.get(key);
 
                         if (lpopList == null || lpopList.isEmpty()) {
-                            outputStream.write("$-1\r\n".getBytes("UTF-8"));
-                            outputStream.flush();
+                            reply.write("$-1\r\n".getBytes("UTF-8"));
+                            reply.flush();
                             break;
                         }
 
@@ -582,7 +595,7 @@ public class Utils {
                             // when we have to delete single element
                             String poppedLpop = lpopList.remove(0);
                             String respLpop = "$" + poppedLpop.length() + "\r\n" + poppedLpop + "\r\n";
-                            outputStream.write(respLpop.getBytes("UTF-8"));
+                            reply.write(respLpop.getBytes("UTF-8"));
                         } else {
                             //  when we have to delete multiple elements
                             StringBuilder respArray = new StringBuilder();
@@ -593,10 +606,10 @@ public class Utils {
                                 respArray.append("$").append(poppedLpop.length()).append("\r\n").append(poppedLpop).append("\r\n");
                             }
 
-                            outputStream.write(respArray.toString().getBytes("UTF-8"));
+                            reply.write(respArray.toString().getBytes("UTF-8"));
                         }
 
-                        outputStream.flush();
+                        reply.flush();
                         break;
 
                     case "BLPOP":
@@ -613,58 +626,60 @@ public class Utils {
                             command_2_is_zero = false;
                         }
 
+                        // `blocked` holds the real socket streams of waiting clients,
+                        // because a BLPOP reply may be written for another client.
                         blocked.add(outputStream);
                         boolean element_is_appended = false;
 
-                        while (command_2_is_zero || System.currentTimeMillis() < deadline) {
-                             
-                          //  System.out.println("***** inside while loop *********");
-
-                           // while(added_or_not){
+                        while (true) {
                             List<String> blpopList = rpushMap.get(blpopKey);
                             if (blpopList != null && !blpopList.isEmpty()) {
 
-                                System.out.println("**  list is inside ***");
-
                                 String poppedElement = blpopList.remove(0);
                                 StringBuilder respBlpop = new StringBuilder();
-
-                                System.out.println(poppedElement + " its this string");
 
                                 respBlpop.append("*2\r\n");
                                 respBlpop.append("$").append(blpopKey.length()).append("\r\n").append(blpopKey).append("\r\n");
                                 respBlpop.append("$").append(poppedElement.length()).append("\r\n").append(poppedElement).append("\r\n");
 
                                 OutputStream out = blocked.get(0);
-                                
-                                System.out.println(" this is outputStream : "+ out);
-                                System.out.println("*** list is here ***");
                                 element_is_appended = true;
 
                                 out.write(respBlpop.toString().getBytes("UTF-8"));
                                 out.flush();
                                 break;
-                           // }
-                          //  blocked.add(outputStream);
-                        }
-                            
-                        //     try {
-                        //         Thread.sleep(10);
-                        //     } catch (InterruptedException ignored) {}
-                        // }
+                            }
+
+                            // Nothing to pop yet. Wait on the lock (which releases it, so
+                            // other clients can push) until a write wakes us or we time out.
+                            long waitMs = 0; // 0 = wait forever
+                            if (!command_2_is_zero) {
+                                waitMs = deadline - System.currentTimeMillis();
+                                if (waitMs <= 0) break;
+                            }
+                            if (!waitForChange(waitMs)) break;
                         }
 
                         if(!element_is_appended){
                             blocked.remove(0);
-                            outputStream.write("$-1\r\n".getBytes());
-                            outputStream.flush();
+                            reply.write("$-1\r\n".getBytes());
+                            reply.flush();
                         }
                         break;
 
         
                     default:
-                        outputStream.write("- unknown command\r\n".getBytes());
+                        reply.write("- unknown command\r\n".getBytes());
                         break;
+                }
+
+                // Wake any client blocked in BLPOP / XREAD BLOCK so it can re-check.
+                Main.LOCK.notifyAll();
+                } // end synchronized (Main.LOCK)
+
+                if (reply.size() > 0) {
+                    reply.writeTo(outputStream);
+                    outputStream.flush();
                 }
             }
 
@@ -717,8 +732,7 @@ public class Utils {
         // outputStream.flush();
 
         for (ReplicaConnection replica : Main.replicaConnections) {
-            replica.getOutputStream().write(buildRespArray("SET", key, value).getBytes());
-            replica.getOutputStream().flush();
+            replica.write(buildRespArray("SET", key, value).getBytes());
             
             replica.setOffset(bytesConsumed);
         }
@@ -862,6 +876,19 @@ public class Utils {
         // if the blocking time is 0, it will wait until a new entry is added to the stream
 
 
+    // Waits on Main.LOCK until another command notifies (or waitMs passes; 0 = forever).
+    // Must be called while holding Main.LOCK. Returns false if the thread was interrupted.
+    private static boolean waitForChange(long waitMs) {
+        try {
+            Main.LOCK.wait(waitMs);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    // Must be called while holding Main.LOCK.
     public static void blockingRead(List<String> command, OutputStream outputStream) throws IOException {
         long blockMs = Long.parseLong(command.get(2));
         boolean new_entry_added=true;
@@ -883,7 +910,7 @@ public class Utils {
         }
         boolean responseFound = false;
 
-        while (System.currentTimeMillis() < deadline || !new_entry_added) {
+        while (true) {
 
             List<Main.StreamEntry> entries = Main.streamMap.get(streamKey);
            
@@ -923,9 +950,13 @@ public class Utils {
                 return;  // Exit if we found a response
             }
 
-            try {
-                Thread.sleep(10);
-            } catch (InterruptedException ignored) {}
+            // Release the lock and wait for another client to write (or time out).
+            long waitMs = 0; // 0 = wait forever
+            if (new_entry_added) {
+                waitMs = deadline - System.currentTimeMillis();
+                if (waitMs <= 0) break;
+            }
+            if (!waitForChange(waitMs)) break;
         }
 
         // If no new entries found after deadline

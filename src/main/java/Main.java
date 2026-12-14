@@ -4,6 +4,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class Main {
 
@@ -50,17 +52,25 @@ public class Main {
     public static long offset = 0;
     public static int replicaReadyForCommands = 0;
 
-    // for storing replica connections output stream
-    public static List<ReplicaConnection> replicaConnections = new ArrayList<>();
+    // Every client runs on its own thread. All reads and writes of the keyspace
+    // (map, streamMap, Utils.rpushMap and the values inside them) must happen
+    // while holding this lock, so commands execute one at a time.
+    // Blocking commands (BLPOP, XREAD BLOCK) wait on it with LOCK.wait(), and
+    // every command calls LOCK.notifyAll() when it finishes.
+    public static final Object LOCK = new Object();
 
-    // for storing the key-value pairs with expiry time
+    // for storing replica connections output stream
+    // (copy-on-write: added by PSYNC, iterated by SET and WAIT on other threads)
+    public static final List<ReplicaConnection> replicaConnections = new CopyOnWriteArrayList<>();
+
+    // for storing the key-value pairs with expiry time (guarded by LOCK)
     public static final Map<String, ValueWithExpiry> map = new HashMap<>();
 
-    // for storing the stream entries 
+    // for storing the stream entries (guarded by LOCK)
     public static final Map<String, List<StreamEntry>> streamMap = new HashMap<>();
 
     // replica that is connected to the master and received the command
-    public static final Map<String, String> config = new HashMap<>();
+    public static final Map<String, String> config = new ConcurrentHashMap<>();
 
     public static void main(String[] args) throws IOException {
         for (int i = 0; i < args.length; i++) {
@@ -148,7 +158,9 @@ public class Main {
                         for (int j = i + 1; j < i + 1 + valueStrLen; j++) {
                             valueBytes[j - (i + 1)] = bytes[j];
                         }
-                        map.put(new String(keyBytes), new ValueWithExpiry(new String(valueBytes), expiryTime));
+                        synchronized (LOCK) {
+                            map.put(new String(keyBytes), new ValueWithExpiry(new String(valueBytes), expiryTime));
+                        }
                     }
                 }
             } catch (IOException e) {

@@ -1,3 +1,4 @@
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -6,8 +7,9 @@ public class ReplicaConnection {
     private final Socket socket;
     private final InputStream inputStream;
     private final OutputStream outputStream;
-    private long offset;
-    public boolean ack=false;
+    // Updated by the replica's own connection thread, read by WAIT on another thread.
+    private volatile long offset;
+    public volatile boolean ack=false;
 
     public ReplicaConnection(Socket socket) throws Exception {
         this.socket = socket;
@@ -21,6 +23,13 @@ public class ReplicaConnection {
         this.inputStream = inputStream;
         this.outputStream = outputStream;
         this.offset = 0;
+    }
+
+    // Writes to a replica come from several threads (SET propagation, WAIT's GETACK),
+    // so they are serialized here to stop commands from interleaving on the wire.
+    public synchronized void write(byte[] bytes) throws IOException {
+        outputStream.write(bytes);
+        outputStream.flush();
     }
 
     public Socket getSocket() {

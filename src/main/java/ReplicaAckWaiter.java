@@ -21,9 +21,7 @@ public class ReplicaAckWaiter {
         // Step 1: Send REPLCONF GETACK * to all replicas
         for (ReplicaConnection replica : Main.replicaConnections) {
             try {
-                Writer writer = new OutputStreamWriter(replica.getOutputStream(), "UTF-8");
-                writer.write("*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
-                writer.flush();
+                replica.write("*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n".getBytes("UTF-8"));
             } catch (Exception e) {
                 // Ignore failed write
             }
