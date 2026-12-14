@@ -73,8 +73,21 @@ public class Main {
     public static final Map<String, String> config = new ConcurrentHashMap<>();
 
     public static void main(String[] args) throws IOException {
+        // AOF defaults, same as real Redis. Override with --appendonly yes etc.
+        config.put("appendonly", "no");
+        config.put("appendfilename", "appendonly.aof");
+        config.put("appendfsync", "everysec");
+
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
+                case "--appendonly":
+                case "--appendfilename":
+                case "--appendfsync":
+                    if (i + 1 < args.length) {
+                        config.put(args[i].substring(2), args[i + 1]);
+                        i++;
+                    }
+                    break;
                 case "--dir":
                     if (i + 1 < args.length) {
                         config.put("dir", args[i + 1]);
@@ -166,6 +179,12 @@ public class Main {
             } catch (IOException e) {
                 System.out.println("RDB file not found or error reading it: " + e);
             }
+        }
+
+        // Replay the append-only file (if appendonly is yes). This runs after the
+        // RDB load, so the AOF's writes land on top of whatever the RDB had.
+        synchronized (LOCK) {
+            Aof.start();
         }
 
         // server socket accepting connections
