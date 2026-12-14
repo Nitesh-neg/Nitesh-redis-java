@@ -9,7 +9,7 @@ Server logs from test runs go to `target/server-logs/` so they don't clutter the
 ## Running them
 
 ```bash
-mvn test                                        # everything, about 20 seconds
+mvn test                                        # everything, about 30 seconds
 mvn test -Dtest=ConcurrencyTest                 # one group
 mvn test -Dtest='ReplicationTest#setIsReplicated'   # one test
 mvn -q test                                     # only the PASS/SKIP lines (no summary at the end)
@@ -18,7 +18,7 @@ mvn -q test                                     # only the PASS/SKIP lines (no s
 The end of a full run looks like this:
 
 ```
-[WARNING] Tests run: 55, Failures: 0, Errors: 0, Skipped: 2
+[WARNING] Tests run: 66, Failures: 0, Errors: 0, Skipped: 2
 [INFO] BUILD SUCCESS
 ```
 
@@ -68,6 +68,20 @@ Starts a master and a replica (`--replicaof "localhost <port>"`) as two processe
 ### RdbLoadTest (5 tests)
 The test writes a small RDB file byte by byte (header, database selector, two plain keys, one key that expires in an hour, one that expired a minute ago), then starts the server with `--dir` and `--dbfilename` pointing at it. It checks the plain keys load, the future-expiry key loads, the already-expired key comes back nil, `KEYS *` lists them, and `CONFIG GET dir` / `CONFIG GET dbfilename` return what the server was started with.
 
+### AofTest (11 tests)
+Every test here starts a server with `--appendonly yes` in its own temp folder, writes some data, kills the server, starts a new one on the same folder, and checks the data is back. Killing is `process.destroy()`, with no clean shutdown, so whatever survives really had to be in the file already.
+- Strings and `INCR` counters come back, the last `SET` wins, and a failed `INCR` isn't saved.
+- Lists come back in the right order after `RPUSH`, `LPUSH`, `LPOP`, `LPOP` with a count, and `BLPOP`.
+- Stream entries keep their IDs, including `1-*` and `*` where the server picked the ID.
+- `SET ... PX 1500` is saved as `PXAT`. The test waits until 1.5 seconds after the original `SET` (not after the restart) and checks the key is gone, which proves the countdown didn't start over.
+- A key that expired while the server was down doesn't come back.
+- A `MULTI`/`EXEC` with writes is saved wrapped in `MULTI` and `EXEC`, and comes back.
+- The test writes a file by hand that ends in a half-written `SET`. The server loads the good part, skips the broken one, trims the file, and the next write lands cleanly after the good part.
+- Same idea with a `MULTI` that never got its `EXEC`: that transaction is skipped.
+- `--appendfsync always` and a custom `--appendfilename` work.
+- `CONFIG GET` returns the three AOF settings.
+- With `appendonly` off (the default) no file is created and data is gone after a restart.
+
 ## The 2 skipped tests
 
 These are real bugs. I wrote the tests anyway and marked them `@Disabled` with the reason, so they show up as SKIP with an explanation instead of failing. When I fix the bug I delete the `@Disabled` line and the test becomes a normal one.
@@ -77,11 +91,12 @@ These are real bugs. I wrote the tests anyway and marked them `@Disabled` with t
 
 ## Showing it to someone
 
-What I'd do, about 5 minutes:
+What I'd do, about 6 minutes:
 
-1. Run `mvn test` and let it go. Each group starts with a `Running ...` line and every test prints one sentence saying what it checked, so it reads well on screen. Point at the summary at the end: 55 run, 0 failures, 2 skipped, BUILD SUCCESS.
+1. Run `mvn test` and let it go. Each group starts with a `Running ...` line and every test prints one sentence saying what it checked, so it reads well on screen. Point at the summary at the end: 66 run, 0 failures, 2 skipped, BUILD SUCCESS.
 2. Open `ConcurrencyTest.java` and explain the 16 x 1000 INCR test, then the "How it's built" part of the README for why one lock fixes it.
 3. Run the blocking demo live with two redis-cli windows (it's in the README).
-4. Mention the 2 skipped tests and what they are. Being upfront about known bugs is better than hiding them.
+4. Show persistence live: start with `--appendonly yes`, `SET` a few things, Ctrl+C, start again, `GET` them. Then `cat appendonly.aof` so they can see it's just the commands.
+5. Mention the 2 skipped tests and what they are. Being upfront about known bugs is better than hiding them.
 
 If someone wants proof the concurrency test actually catches the bug, check out the commit before the thread-safety fix, copy `src/test` and `pom.xml` over, and run `mvn test -Dtest=ConcurrencyTest`. It fails.

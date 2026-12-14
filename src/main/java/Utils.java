@@ -245,6 +245,11 @@ public class Utils {
                         Main.StreamEntry entry = new Main.StreamEntry(entryId, fields);
                         Main.streamMap.computeIfAbsent(streamKey, k -> new ArrayList<>()).add(entry);
 
+                        // log the real ID, so a replay doesn't generate a different one
+                        List<String> xaddLog = new ArrayList<>(command);
+                        xaddLog.set(2, entryId);
+                        Aof.log(xaddLog.toArray(new String[0]));
+
                        
                         String respBulk = "$" + entryId.length() + "\r\n" + entryId + "\r\n";
                         reply.write(respBulk.getBytes("UTF-8"));
@@ -430,6 +435,7 @@ public class Utils {
 
                             StringBuilder execResponse = new StringBuilder();
                             execResponse.append("*").append(transactionCommands.size()).append("\r\n");
+                            Aof.beginTransaction();
 
                             while(!transactionCommands.isEmpty()){
                                 List<String> transactionCommand = transactionCommands.remove(0);
@@ -447,6 +453,7 @@ public class Utils {
                                 }
                                 execResponse.append(response);
                             }
+                            Aof.endTransaction();
                             reply.write(execResponse.toString().getBytes("UTF-8"));
                             reply.flush();
                             transactionStarted = false;
@@ -496,6 +503,7 @@ public class Utils {
                             reply.write(respRpush.getBytes("UTF-8"));
                             reply.flush();
                         }
+                        Aof.log(command.toArray(new String[0]));
 
                         break;
 
@@ -548,6 +556,7 @@ public class Utils {
                             list.add(0, command.get(i));  // insert at beginning
                         }
                         rpushMap.put(key, list);
+                        Aof.log(command.toArray(new String[0]));
                         String response = ":" + list.size() + "\r\n";
                         reply.write(response.getBytes("UTF-8"));
                         reply.flush();
@@ -590,6 +599,7 @@ public class Utils {
 
                         //  to make sure that the number of elements that are removed should not be out of bound
                         count = Math.min(count, lpopList.size());
+                        Aof.log("LPOP", key, String.valueOf(count));
 
                         if (command.size() < 3) {
                             // when we have to delete single element
@@ -636,6 +646,7 @@ public class Utils {
                             if (blpopList != null && !blpopList.isEmpty()) {
 
                                 String poppedElement = blpopList.remove(0);
+                                Aof.log("LPOP", blpopKey);
                                 StringBuilder respBlpop = new StringBuilder();
 
                                 respBlpop.append("*2\r\n");
@@ -699,6 +710,7 @@ public class Utils {
                 long currentValue = Long.parseLong(incrValue.value); // convert a valid integer string to long
                 long newValue = currentValue + increment;
                 incrValue.value = String.valueOf(newValue);
+                Aof.log("INCR", incrKey);
                 return ":" + newValue + "\r\n";
             } catch (NumberFormatException e) {
                 return "-ERR value is not an integer or out of range\r\n";
@@ -706,6 +718,7 @@ public class Utils {
         } else {
             incrValue = new Main.ValueWithExpiry(String.valueOf(increment), Long.MAX_VALUE);
             Main.map.put(incrKey, incrValue);
+            Aof.log("INCR", incrKey);
             return ":" + increment + "\r\n";
         }
     }
@@ -723,11 +736,26 @@ public class Utils {
             } catch (NumberFormatException e) {
                 return ("-ERR invalid PX value\r\n");
             }
+        } else if (command.size() >= 5 && command.get(3).equalsIgnoreCase("PXAT")) {
+            // absolute unix time in ms; this is also what the AOF stores
+            try {
+                expiryTime = Long.parseLong(command.get(4));
+            } catch (NumberFormatException e) {
+                return ("-ERR invalid PXAT value\r\n");
+            }
         }
 
         master_offset += bytesConsumed;
 
         Main.map.put(key, new Main.ValueWithExpiry(value, expiryTime));
+
+        // PX is relative to "now", so store the absolute time instead.
+        // Otherwise a replay would restart the countdown.
+        if (expiryTime == Long.MAX_VALUE) {
+            Aof.log("SET", key, value);
+        } else {
+            Aof.log("SET", key, value, "PXAT", String.valueOf(expiryTime));
+        }
         // outputStream.write("+OK\r\n".getBytes());
         // outputStream.flush();
 
